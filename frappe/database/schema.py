@@ -11,6 +11,7 @@ SPECIAL_CHAR_PATTERN = re.compile(r"[\W]", flags=re.UNICODE)
 VARCHAR_CAST_PATTERN = re.compile(r"varchar\(([\d]+)\)")
 
 CONFIGURABLE_DECIMAL_TYPES = ("Currency", "Float", "Percent")
+MIN_VARCHAR_LENGTH = 64
 DEFAULT_DECIMAL_LENGTH = 21
 DEFAULT_DECIMAL_PRECISION = 9
 MAX_DECIMAL_LENGTH = 65
@@ -148,7 +149,8 @@ class DBTable:
 					# case when the field is no longer a varchar
 					continue
 				current_length = current_length[0]
-				if cint(current_length) > cint(new_length):
+				stored_length = max(cint(new_length), MIN_VARCHAR_LENGTH)
+				if cint(current_length) > stored_length:
 					try:
 						# check for truncation
 						max_length = frappe.db.sql(
@@ -161,7 +163,7 @@ class DBTable:
 							continue
 						raise
 
-					if max_length and max_length[0][0] and max_length[0][0] > new_length:
+					if max_length and max_length[0][0] and max_length[0][0] > stored_length:
 						if col.fieldname in self.columns:
 							self.columns[col.fieldname].length = current_length
 						info_message = _(
@@ -470,8 +472,8 @@ def get_definition(fieldtype, precision=None, length=None, *, options=None, duck
 		if length:
 			if coltype == "varchar":
 				# Reference: https://mariadb.com/docs/server/server-usage/storage-engines/innodb/innodb-row-formats/troubleshooting-row-size-too-large-errors-with-innodb
-				if cint(length) < 64:
-					length = 64
+				if cint(length) < MIN_VARCHAR_LENGTH:
+					length = MIN_VARCHAR_LENGTH
 				size = length
 			elif coltype == "int" and length < 11:
 				# allow setting custom length for int if length provided is less than 11

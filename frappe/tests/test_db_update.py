@@ -595,6 +595,35 @@ class TestDBUpdate(IntegrationTestCase):
 			)[0][0]
 		self.assertEqual(length, 64)
 
+	def test_sync_that_keeps_a_varchar_length_reads_no_rows(self):
+		doctype = new_doctype(
+			fields=[{"label": "Code", "fieldname": "code", "fieldtype": "Data", "length": 10}]
+		).insert()
+		frappe.get_doc({"doctype": doctype.name, "code": "abc"}).insert()
+
+		self.assertEqual(varchar_length_scans(doctype.name), [])
+		self.assertEqual(get_table_column(doctype.name, "code").type, "varchar(64)")
+
+	def test_sync_that_narrows_a_varchar_still_checks_its_data(self):
+		doctype = new_doctype(fields=[{"label": "Code", "fieldname": "code", "fieldtype": "Data"}]).insert()
+		name = frappe.get_doc({"doctype": doctype.name, "code": "x" * 100}).insert().name
+		make_property_setter(doctype.name, "code", "length", 80, "Int")
+
+		self.assertEqual(len(varchar_length_scans(doctype.name)), 1)
+		self.assertEqual(get_table_column(doctype.name, "code").type, "varchar(140)")
+
+		frappe.db.set_value(doctype.name, name, "code", "x" * 20)
+		self.assertEqual(len(varchar_length_scans(doctype.name)), 1)
+		self.assertEqual(get_table_column(doctype.name, "code").type, "varchar(80)")
+
+	def test_sync_below_the_varchar_floor_keeps_data_that_fits_the_floor(self):
+		doctype = new_doctype(fields=[{"label": "Code", "fieldname": "code", "fieldtype": "Data"}]).insert()
+		frappe.get_doc({"doctype": doctype.name, "code": "x" * 30}).insert()
+		make_property_setter(doctype.name, "code", "length", 10, "Int")
+
+		self.assertEqual(len(varchar_length_scans(doctype.name)), 1)
+		self.assertEqual(get_table_column(doctype.name, "code").type, "varchar(64)")
+
 	def test_trim_table_drops_every_orphaned_column(self):
 		from frappe.database.schema import add_column
 
@@ -715,3 +744,14 @@ def get_column_default_expression(table, column):
 		(table, column),
 		pluck=True,
 	)
+
+
+def varchar_length_scans(doctype):
+	"""Sync `doctype` and return the truncation checks it ran"""
+	sql = frappe.db.__class__.sql
+	with patch.object(frappe.db.__class__, "sql", autospec=True, side_effect=sql) as spy:
+		frappe.db.updatedb(doctype)
+	queries = (
+		call.args[1] if len(call.args) > 1 else call.kwargs.get("query") for call in spy.call_args_list
+	)
+	return [str(query) for query in queries if "CHAR_LENGTH" in str(query)]
