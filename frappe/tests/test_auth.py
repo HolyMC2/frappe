@@ -25,7 +25,14 @@ from frappe.auth import (
 )
 from frappe.core.doctype.user.user import User, generate_keys
 from frappe.frappeclient import AuthError, FrappeClient
-from frappe.sessions import Session, get_expired_sessions, get_expiry_in_seconds, hash_sid
+from frappe.sessions import (
+	Session,
+	generate_csrf_token,
+	get_csrf_token,
+	get_expired_sessions,
+	get_expiry_in_seconds,
+	hash_sid,
+)
 from frappe.tests import IntegrationTestCase, UnitTestCase
 from frappe.tests.test_api import FrappeAPITestCase
 from frappe.tests.utils.test_capabilities import TestService, requires_test_service
@@ -907,3 +914,83 @@ class TestSessionExpiry(FrappeAPITestCase):
 		frappe.local.response["session_expired"] = 1
 		with self.assertRaises(frappe.PermissionError):
 			frappe.is_whitelisted(not_whitelisted)
+
+
+class TestCsrfToken(IntegrationTestCase):
+	def setUp(self):
+		super().setUp()
+		from frappe.core.doctype.user.test_user import test_user
+		from frappe.sessions import delete_session
+		from frappe.utils import set_request
+
+		self.addCleanup(frappe.db.commit)
+		user = self.enterContext(test_user(roles=[]))
+		with patch.object(frappe.local, "request", None, create=True):
+			set_request(path="/")
+			frappe.local.cookie_manager = CookieManager()
+			frappe.local.login_manager = LoginManager()
+			frappe.local.login_manager.login_as(user.name)
+		self.addCleanup(frappe.set_user, "Administrator")
+		self.sid = frappe.session.sid
+		self.claim = frappe.cache.make_key(f"csrf_token:{hash_sid(self.sid)}")
+		self.addCleanup(frappe.cache.delete, self.claim)
+		self.addCleanup(delete_session, self.sid, user.name)
+		self.enterContext(patch.object(frappe, "in_test", False))
+
+	def saved_session(self):
+		row = frappe.db.sql("select sessiondata from tabSessions where sid = %s", hash_sid(self.sid))
+		return frappe.parse_json(row[0][0])
+
+	def test_first_request_creates_and_saves_the_token(self):
+		token = get_csrf_token()
+		self.assertTrue(token)
+		self.assertEqual(self.saved_session().csrf_token, token)
+		self.assertEqual(get_csrf_token(), token)
+
+	def test_request_that_loaded_the_session_before_the_save_takes_the_saved_token(self):
+		token = get_csrf_token()
+		frappe.cache.delete(self.claim)
+		frappe.local.session.data.csrf_token = None
+		with patch.object(Session, "update") as update:
+			self.assertEqual(get_csrf_token(), token)
+		update.assert_not_called()
+
+	def test_request_arriving_while_the_first_one_saves_saves_the_same_token(self):
+		with patch.object(Session, "update"):
+			token = get_csrf_token()
+		frappe.local.session.data.csrf_token = None
+		self.assertEqual(get_csrf_token(), token)
+		self.assertEqual(self.saved_session().csrf_token, token)
+
+	def test_token_is_still_given_when_redis_is_down(self):
+		with patch.object(frappe.cache, "set", side_effect=redis.exceptions.ConnectionError):
+			token = get_csrf_token()
+		self.assertTrue(token)
+		self.assertEqual(self.saved_session().csrf_token, token)
+
+	def test_generate_csrf_token_always_makes_a_new_token(self):
+		token = get_csrf_token()
+		generate_csrf_token()
+		self.assertNotEqual(frappe.local.session.data.csrf_token, token)
+		self.assertEqual(self.saved_session().csrf_token, frappe.local.session.data.csrf_token)
+
+	def test_guests_do_not_share_a_token(self):
+		tokens = set()
+		for _guest in range(2):
+			with (
+				patch.object(frappe.local, "session", frappe.local.session),
+				patch.object(frappe.local, "session_obj", Session(user="Guest", resume=True)),
+			):
+				tokens.add(get_csrf_token())
+		self.assertEqual(len(tokens), 2)
+
+	def test_token_auth_request_over_another_users_cookie_does_not_take_their_token(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		with patch.object(Session, "update"):
+			cookie_users_token = get_csrf_token()
+		frappe.set_user("Administrator")
+		token_user = self.enterContext(test_user(roles=[]))
+		frappe.set_user(token_user.name)
+		with patch.object(Session, "update"):
+			self.assertNotEqual(get_csrf_token(), cookie_users_token)

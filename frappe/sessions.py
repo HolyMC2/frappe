@@ -234,15 +234,49 @@ def get_boot_assets_json():
 
 def get_csrf_token():
 	if not frappe.local.session.data.csrf_token:
-		generate_csrf_token()
+		_claim_csrf_token()
 
 	return frappe.local.session.data.csrf_token
 
 
 def generate_csrf_token():
-	frappe.local.session.data.csrf_token = frappe.generate_hash()
+	_save_csrf_token(frappe.generate_hash())
+
+
+def _claim_csrf_token():
+	"""Give the requests that open a session together one CSRF token. A request that finds no saved
+	token claims a new one in Redis for a minute (SET NX); a request that loses the claim saves the
+	claimed token instead of its own."""
+	session_obj = getattr(frappe.local, "session_obj", None)
+	if getattr(session_obj, "sid", "Guest") == "Guest" or session_obj.user != frappe.session.user:
+		generate_csrf_token()
+		return
+
+	if token := _saved_csrf_token(session_obj.sid_hash):
+		frappe.local.session.data.csrf_token = token
+		return
+
+	token = frappe.generate_hash()
+	key = frappe.cache.make_key(f"csrf_token:{session_obj.sid_hash}")
+	try:
+		if not frappe.cache.set(key, token, nx=True, ex=60):  # nosemgrep: frappe-cache-breaks-multitenancy
+			token = cstr(frappe.cache.get(key)) or token  # nosemgrep: frappe-cache-breaks-multitenancy
+	except redis.exceptions.ConnectionError:
+		pass
+
+	_save_csrf_token(token)
+
+
+def _save_csrf_token(token: str) -> None:
+	frappe.local.session.data.csrf_token = token
 	if not frappe.in_test:
 		frappe.local.session_obj.update(force=True)
+
+
+def _saved_csrf_token(sid_hash: str) -> str | None:
+	"""The token saved in the session cache, read from Redis and not from this request's copy."""
+	frappe.local.cache.get(frappe.cache.make_key("session"), {}).pop(sid_hash, None)
+	return (frappe.cache.hget("session", sid_hash) or {}).get("csrf_token")
 
 
 class Session:
