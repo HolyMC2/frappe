@@ -207,6 +207,10 @@ class PostgresExceptionUtil:
 		)
 
 	@staticmethod
+	def ends_transaction(e: BaseException) -> bool:
+		return False
+
+	@staticmethod
 	def is_timedout(e):
 		return isinstance(e, errors.QueryCanceled | errors.LockNotAvailable | frappe.QueryTimeoutError)
 

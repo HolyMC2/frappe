@@ -1745,7 +1745,12 @@ def savepoint(catch: type | tuple[type, ...] = Exception):
 		savepoint = "".join(random.sample(string.ascii_lowercase, 10))
 		frappe.db.savepoint(savepoint)
 		yield  # control back to calling function
-	except catch:
+	except BaseException as e:
+		if frappe.db.ends_transaction(e):
+			frappe.db.rollback()
+			raise
+		if not isinstance(e, catch):
+			raise
 		frappe.db.rollback(save_point=savepoint)
 	else:
 		frappe.db.release_savepoint(savepoint)

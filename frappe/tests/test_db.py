@@ -18,6 +18,7 @@ from frappe.query_builder import Field
 from frappe.query_builder.functions import Concat_ws
 from frappe.tests import IntegrationTestCase, UnitTestCase, timeout
 from frappe.tests.test_query_builder import db_type_is, run_only_if, unimplemented_for
+from frappe.tests.utils.db_conflicts import commit_a_change_after_this_read, snapshot_isolation
 from frappe.utils import add_days, get_user_by_email, now, random_string, set_request
 from frappe.utils.data import now_datetime
 from frappe.utils.testutils import clear_custom_fields
@@ -2848,6 +2849,26 @@ class TestConcurrency(IntegrationTestCase):
 			frappe.db.rollback()
 			new_value = frappe.db.get_value("Note", note.name, "title", cache=True)
 			self.assertEqual(new_value, new_title)
+
+	@run_only_if(db_type_is.MARIADB)
+	@timeout(10, "unexpected locking")
+	def test_savepoint_after_the_server_ended_the_transaction(self):
+		for catch in (frappe.QueryDeadlockError, frappe.DuplicateEntryError):
+			with self.subTest(catch=catch.__name__):
+				rolled_back = []
+				with snapshot_isolation():
+					note = frappe.get_doc(doctype="Note", title=frappe.generate_hash()).insert()
+					frappe.db.after_rollback.add(lambda note=note: rolled_back.append(note.name))
+					commit_a_change_after_this_read(self, "Administrator")
+
+					with self.assertRaises(frappe.QueryDeadlockError):
+						with savepoint(catch=catch):
+							frappe.db.set_value(
+								"User", "Administrator", "last_login", now(), update_modified=False
+							)
+
+					self.assertEqual(rolled_back, [note.name])
+					self.assertFalse(frappe.db.exists("Note", note.name))
 
 
 def bad_hook(*args, **kwargs):

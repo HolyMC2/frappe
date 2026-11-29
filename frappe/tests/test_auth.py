@@ -26,10 +26,16 @@ from frappe.auth import (
 from frappe.core.doctype.user.user import User, generate_keys
 from frappe.frappeclient import AuthError, FrappeClient
 from frappe.sessions import Session, get_expired_sessions, get_expiry_in_seconds, hash_sid
-from frappe.tests import IntegrationTestCase, UnitTestCase
+from frappe.tests import IntegrationTestCase, UnitTestCase, timeout
 from frappe.tests.test_api import FrappeAPITestCase
+from frappe.tests.test_query_builder import db_type_is, run_only_if
+from frappe.tests.utils.db_conflicts import (
+	commit_a_change_after_this_read,
+	snapshot_isolation,
+	user_row_locked,
+)
 from frappe.tests.utils.test_capabilities import TestService, requires_test_service
-from frappe.utils import get_datetime, get_site_url, get_user_by_email, now
+from frappe.utils import get_datetime, get_site_url, get_user_by_email, now, set_request
 from frappe.utils.data import add_to_date, sha256_hash
 from frappe.utils.logging import get_log_db, log_table
 from frappe.utils.password import check_password
@@ -907,3 +913,68 @@ class TestSessionExpiry(FrappeAPITestCase):
 		frappe.local.response["session_expired"] = 1
 		with self.assertRaises(frappe.PermissionError):
 			frappe.is_whitelisted(not_whitelisted)
+
+
+class TestSignInOfTheSameUserElsewhere(IntegrationTestCase):
+	def setUp(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		context = test_user(roles=["System Manager"], commit=True)
+		self.user = context.__enter__().name
+		frappe.db.commit()
+		self.addCleanup(frappe.db.commit)
+		self.addCleanup(context.__exit__, None, None, None)
+		session, request = frappe.local.session, getattr(frappe.local, "request", None)
+		self.addCleanup(setattr, frappe.local, "request", request)
+		self.addCleanup(setattr, frappe.local, "session", session)
+		set_request(method="POST", path="/api/method/login")
+
+	def sign_in(self):
+		started = Session(self.user, full_name="Test", user_type="System User")
+		self.addCleanup(frappe.cache.hdel, "session", started.sid_hash)
+		self.addCleanup(frappe.db.commit)
+		self.addCleanup(frappe.db.sql, "delete from `tabSessions` where sid = %s", started.sid_hash)
+		return started
+
+	def saved_session(self, started):
+		with self.secondary_connection():
+			frappe.db.rollback()
+			return frappe.db.sql("select user from `tabSessions` where sid = %s", started.sid_hash)
+
+	@run_only_if(db_type_is.MARIADB)
+	@timeout(10, "unexpected locking")
+	def test_sign_in_survives_a_concurrent_sign_in_of_the_same_user(self):
+		with snapshot_isolation():
+			commit_a_change_after_this_read(self, self.user)
+			signing_in = now()
+			started = self.sign_in()
+			saved = self.saved_session(started)
+			last_login = frappe.db.get_value("User", self.user, "last_login")
+
+		self.assertEqual(saved, ((self.user,),))
+		self.assertGreaterEqual(get_datetime(last_login), get_datetime(signing_in))
+
+	@run_only_if(db_type_is.MARIADB)
+	@timeout(20, "unexpected locking")
+	def test_sign_in_survives_a_locked_user_row(self):
+		before = frappe.db.get_value("User", self.user, "last_login")
+		with user_row_locked(self, self.user):
+			started = self.sign_in()
+			saved = frappe.db.sql("select user from `tabSessions` where sid = %s", started.sid_hash)
+
+		self.assertEqual(saved, ((self.user,),))
+		self.assertEqual(frappe.db.get_value("User", self.user, "last_login"), before)
+
+	@run_only_if(db_type_is.MARIADB)
+	@timeout(10, "unexpected locking")
+	def test_a_conflict_inside_a_document_event_is_raised(self):
+		from frappe.sessions import update_user_metadata
+
+		with snapshot_isolation():
+			commit_a_change_after_this_read(self, self.user)
+			frappe.db._disable_transaction_control += 1
+			try:
+				with self.assertRaises(frappe.QueryDeadlockError):
+					update_user_metadata(self.user, last_active=now())
+			finally:
+				frappe.db._disable_transaction_control -= 1

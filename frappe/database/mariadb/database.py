@@ -46,6 +46,13 @@ class MariaDBExceptionUtil:
 		return e.args and e.args[0] == ER.LOCK_WAIT_TIMEOUT
 
 	@staticmethod
+	def ends_transaction(e: BaseException) -> bool:
+		"""InnoDB rolls back the whole transaction on a deadlock or a snapshot conflict, savepoints included."""
+		return isinstance(
+			e, MySQLdb.Error | frappe.QueryDeadlockError
+		) and MariaDBExceptionUtil.is_deadlocked(e)
+
+	@staticmethod
 	def is_read_only_mode_error(e: MySQLdb.Error) -> bool:
 		return e.args and e.args[0] == ER.CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
 

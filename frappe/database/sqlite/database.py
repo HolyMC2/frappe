@@ -66,6 +66,10 @@ class SQLiteExceptionUtil:
 			return True
 		return getattr(e, "sqlite_errorcode", None) == sqlite3.SQLITE_BUSY_SNAPSHOT
 
+	@staticmethod
+	def ends_transaction(e: BaseException) -> bool:
+		return False
+
 	@classmethod
 	def is_timedout(cls, e: sqlite3.Error) -> bool:
 		if isinstance(e, frappe.QueryTimeoutError):

@@ -19,7 +19,6 @@ import frappe.utils
 from frappe import _
 from frappe.apps import get_apps, get_default_path, is_desk_apps
 from frappe.cache_manager import clear_user_cache, reset_metadata_version
-from frappe.database import savepoint
 from frappe.query_builder import Order
 from frappe.utils import cint, cstr, get_assets_json, get_user_display_id
 from frappe.utils.change_log import has_app_update_notifications
@@ -512,9 +511,11 @@ def update_user_metadata(
 	"""Best-effort update of a user's session metadata (``last_login``, ``last_ip``, ``last_active``).
 
 	A user can be logged in from many sessions/tabs at once, so these writes frequently
-	contend on the same User row and can deadlock. The data is non-critical -- the next
-	request refreshes it -- so the write is wrapped in a savepoint and any failure is
-	swallowed rather than aborting the surrounding transaction.
+	contend on the same User row and can deadlock or wait for its lock. The data is
+	non-critical -- the next request refreshes it -- so a conflict or a lock timeout is
+	swallowed. A deadlock can end the whole transaction (MariaDB), so the caller's writes
+	are committed first. Inside a document event, where Frappe holds transaction control,
+	nothing is committed and a conflict is raised.
 	"""
 	values = {}
 	if last_login is not None:
@@ -527,17 +528,28 @@ def update_user_metadata(
 	if user == "Guest" or not values:
 		return
 
-	with savepoint(frappe.QueryDeadlockError):
-		user_doctype = frappe.qb.DocType("User")
-		query = frappe.qb.update(user_doctype).where(user_doctype.name == user)
-		for field, value in values.items():
-			query = query.set(user_doctype[field], value)
-		query.run()
+	if frappe.db._disable_transaction_control:
+		_update_user_row(user, values, run_notifications)
+		return
 
-		if run_notifications:
-			user_doc = frappe.get_lazy_doc("User", user)
-			user_doc.run_notifications("before_change")
-			user_doc.run_notifications("on_update")
+	frappe.db.commit()
+	try:
+		_update_user_row(user, values, run_notifications)
+	except (frappe.QueryDeadlockError, frappe.QueryTimeoutError):
+		frappe.db.rollback()
+
+
+def _update_user_row(user: str, values: dict, run_notifications: bool):
+	user_doctype = frappe.qb.DocType("User")
+	query = frappe.qb.update(user_doctype).where(user_doctype.name == user)
+	for field, value in values.items():
+		query = query.set(user_doctype[field], value)
+	query.run()
+
+	if run_notifications:
+		user_doc = frappe.get_lazy_doc("User", user)
+		user_doc.run_notifications("before_change")
+		user_doc.run_notifications("on_update")
 
 
 def get_expiry_period_for_query():
